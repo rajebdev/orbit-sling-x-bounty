@@ -1,0 +1,814 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ORBIT SLING — Neon Gravity Slingshot Arcade</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #060711;
+    color: #f4f7ff;
+    font-family: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    cursor: crosshair;
+  }
+  .hud {
+    position: fixed;
+    top: 24px;
+    left: 28px;
+    right: 28px;
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    pointer-events: none;
+    z-index: 10;
+  }
+  .hud-group {
+    display: flex;
+    gap: 14px;
+    align-items: center;
+  }
+  .pill {
+    background: rgba(11, 13, 28, 0.78);
+    border: 1.5px solid rgba(255, 255, 255, 0.14);
+    backdrop-filter: blur(10px);
+    border-radius: 14px;
+    padding: 10px 18px;
+    box-shadow: 0 8px 30px rgba(0, 0, 0, 0.45);
+  }
+  .pill-label {
+    font-size: 11px;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: rgba(186, 200, 235, 0.7);
+    margin-bottom: 2px;
+  }
+  .pill-value {
+    font-size: 26px;
+    font-weight: 800;
+    letter-spacing: 0.03em;
+    color: #ffffff;
+  }
+  .pill-value.cyan { color: #36f3ff; text-shadow: 0 0 18px rgba(54, 243, 255, 0.45); }
+  .pill-value.magenta { color: #ff4db8; text-shadow: 0 0 18px rgba(255, 77, 184, 0.5); }
+  .pill-value.gold { color: #ffd166; text-shadow: 0 0 18px rgba(255, 209, 102, 0.45); }
+  .hint {
+    position: fixed;
+    bottom: 22px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: rgba(10, 12, 26, 0.76);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 999px;
+    padding: 8px 20px;
+    font-size: 13px;
+    letter-spacing: 0.08em;
+    color: rgba(235, 242, 255, 0.85);
+    pointer-events: none;
+    z-index: 10;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div class="hud" id="hud">
+  <div class="hud-group" id="hud-left">
+    <div class="pill">
+      <div class="pill-label">ORBIT SLING</div>
+      <div class="pill-value cyan" id="wave-val">WAVE 1</div>
+    </div>
+    <div class="pill">
+      <div class="pill-label">PROBES</div>
+      <div class="pill-value gold" id="probes-val">5</div>
+    </div>
+  </div>
+  <div class="hud-group" id="hud-right">
+    <div class="pill">
+      <div class="pill-label">COMBO</div>
+      <div class="pill-value magenta" id="combo-val">1x</div>
+    </div>
+    <div class="pill">
+      <div class="pill-label">SCORE</div>
+      <div class="pill-value" id="score-val">0</div>
+    </div>
+  </div>
+</div>
+<div class="hint" id="hint">DRAG OR MOVE MOUSE TO AIM GRAVITY ARC · CLICK OR SPACE TO LAUNCH · R TO RESET</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const waveEl = document.getElementById('wave-val');
+  const probesEl = document.getElementById('probes-val');
+  const comboEl = document.getElementById('combo-val');
+  const scoreEl = document.getElementById('score-val');
+  const hudEl = document.getElementById('hud');
+  const hintEl = document.getElementById('hint');
+
+  let W = window.innerWidth;
+  let H = window.innerHeight;
+  let dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+  function resize(w = window.innerWidth, h = window.innerHeight) {
+    W = w;
+    H = h;
+    canvas.width = Math.floor(W * dpr);
+    canvas.height = Math.floor(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  resize();
+  window.addEventListener('resize', () => resize());
+
+  // Deterministic PRNG for stars and crystal facets
+  let rngState = 20261202;
+  function rand() {
+    rngState = (rngState * 1664525 + 1013904223) >>> 0;
+    return rngState / 4294967296;
+  }
+
+  // Optional WebAudio synth (triggers on user interaction)
+  let audioCtx = null;
+  function ensureAudio() {
+    if (!audioCtx && typeof AudioContext !== 'undefined') {
+      try { audioCtx = new AudioContext(); } catch {}
+    }
+  }
+  function playTone(freq, dur, type = 'sine', vol = 0.08, slideTo = null) {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, now);
+    if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, now + dur);
+    gain.gain.setValueAtTime(vol, now);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+    osc.connect(gain).connect(audioCtx.destination);
+    osc.start(now);
+    osc.stop(now + dur);
+  }
+
+  const stars = Array.from({ length: 160 }, () => ({
+    x: rand(),
+    y: rand(),
+    r: 0.7 + rand() * 1.9,
+    a: 0.25 + rand() * 0.75,
+    twinkle: rand() * Math.PI * 2,
+    speed: 0.8 + rand() * 2.4,
+    hue: rand() > 0.78 ? '#ff85d0' : (rand() > 0.45 ? '#8cf6ff' : '#ffffff')
+  }));
+
+  const state = {
+    time: 0,
+    wave: 1,
+    score: 0,
+    combo: 0,
+    maxCombo: 1,
+    probesLeft: 5,
+    renderTier: 3, // 1: wireframe, 2: physics+trails, 3: full bloom & juice
+    manualStepping: false,
+    shake: 0,
+    flash: 0,
+    banner: null,
+    launcher: { x: 0.13, y: 0.56, aimAngle: -0.35, power: 760 },
+    wells: [],
+    asteroids: [],
+    probes: [],
+    particles: [],
+    rings: [],
+    popups: [],
+    dragging: false,
+    pointer: { x: 0, y: 0 }
+  };
+
+  function makeCrystal(x, y, radius, kind = 'cyan', orbit = null) {
+    const sides = kind === 'gold' ? 6 : 7;
+    const verts = [];
+    for (let i = 0; i < sides; i++) {
+      const ang = (i / sides) * Math.PI * 2;
+      const jitter = kind === 'gold' ? (i % 2 === 0 ? 1.12 : 0.78) : (0.82 + rand() * 0.34);
+      verts.push({ ang, r: radius * jitter });
+    }
+    return {
+      x, y,
+      baseX: x, baseY: y,
+      r: radius,
+      kind,
+      verts,
+      rot: rand() * Math.PI * 2,
+      rotSpeed: (rand() - 0.5) * 1.4,
+      orbit,
+      alive: true,
+      pulse: rand() * Math.PI * 2
+    };
+  }
+
+  function loadWave(waveNum) {
+    state.wave = waveNum;
+    state.probesLeft = 5;
+    state.probes = [];
+    state.combo = 0;
+    state.wells = [];
+    state.asteroids = [];
+
+    const cx = W * 0.52;
+    const cy = H * 0.52;
+
+    if (waveNum === 1) {
+      state.launcher = { x: W * 0.14, y: H * 0.62, aimAngle: -0.92, power: 520 };
+      state.wells = [
+        { x: W * 0.52, y: H * 0.54, mass: 1.85e8, r: 46, color: '#ff2fa4', glow: 'rgba(255,47,164,0.38)' }
+      ];
+      const pts = [
+        [0.261, 0.347, 27, 'cyan'],
+        [0.355, 0.250, 29, 'gold'],
+        [0.477, 0.208, 28, 'magenta'],
+        [0.623, 0.280, 30, 'cyan'],
+        [0.732, 0.490, 29, 'gold'],
+        [0.770, 0.715, 31, 'magenta'],
+        [0.460, 0.810, 27, 'cyan'],
+        [0.610, 0.815, 28, 'gold']
+      ];
+      for (const [fx, fy, r, k] of pts) {
+        state.asteroids.push(makeCrystal(W * fx, H * fy, r, k));
+      }
+    } else {
+      state.launcher = { x: W * 0.12, y: H * 0.62, aimAngle: -0.45, power: 480 };
+      state.wells = [
+        { x: W * 0.42, y: H * 0.38, mass: 1.65e8, r: 40, color: '#ff2fa4', glow: 'rgba(255,47,164,0.36)' },
+        { x: W * 0.67, y: H * 0.64, mass: 1.85e8, r: 42, color: '#29f0ff', glow: 'rgba(41,240,255,0.36)' }
+      ];
+      const pts = [
+        [0.250, 0.490, 26, 'cyan'],
+        [0.350, 0.422, 27, 'gold'],
+        [0.575, 0.306, 29, 'magenta'],
+        [0.730, 0.318, 28, 'gold'],
+        [0.844, 0.433, 30, 'cyan'],
+        [0.902, 0.618, 29, 'magenta'],
+        [0.895, 0.785, 30, 'gold'],
+        [0.430, 0.760, 27, 'cyan']
+      ];
+      for (const [fx, fy, r, k] of pts) {
+        state.asteroids.push(makeCrystal(W * fx, H * fy, r, k));
+      }
+    }
+    syncHud();
+  }
+
+  function syncHud() {
+    waveEl.textContent = `WAVE ${state.wave}`;
+    probesEl.textContent = `${state.probesLeft}`;
+    comboEl.textContent = `${Math.max(1, state.combo)}x`;
+    scoreEl.textContent = state.score.toLocaleString('en-US');
+  }
+
+  function spawnBurst(x, y, color, count = 28, speed = 260) {
+    for (let i = 0; i < count; i++) {
+      const ang = rand() * Math.PI * 2;
+      const spd = (0.25 + rand() * 0.95) * speed;
+      state.particles.push({
+        x, y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        r: 2 + rand() * 4.5,
+        life: 0.45 + rand() * 0.55,
+        maxLife: 1,
+        color
+      });
+    }
+    state.rings.push({ x, y, r: 10, maxR: 120 + rand() * 50, life: 0.42, maxLife: 0.42, color });
+  }
+
+  function spawnPopup(x, y, text, color = '#ffffff', size = 28) {
+    state.popups.push({ x, y, vy: -68, text, color, size, life: 1.05, maxLife: 1.05 });
+  }
+
+  function fireProbe(angle = state.launcher.aimAngle, power = state.launcher.power) {
+    if (state.probesLeft <= 0) return null;
+    state.probesLeft -= 1;
+    const lx = state.launcher.x;
+    const ly = state.launcher.y;
+    const probe = {
+      x: lx + Math.cos(angle) * 28,
+      y: ly + Math.sin(angle) * 28,
+      vx: Math.cos(angle) * power,
+      vy: Math.sin(angle) * power,
+      r: 9,
+      hits: 0,
+      life: 6.0,
+      trail: []
+    };
+    state.probes.push(probe);
+    spawnBurst(probe.x, probe.y, '#36f3ff', 14, 150);
+    playTone(260, 0.16, 'triangle', 0.12, 620);
+    syncHud();
+    return probe;
+  }
+
+  function predictTrajectory(angle, power, steps = 165) {
+    const dt = 1 / 60;
+    const sdt = dt / 4;
+    let x = state.launcher.x + Math.cos(angle) * 28;
+    let y = state.launcher.y + Math.sin(angle) * 28;
+    let vx = Math.cos(angle) * power;
+    let vy = Math.sin(angle) * power;
+    const pts = [];
+    for (let i = 0; i < steps; i++) {
+      for (let s = 0; s < 4; s++) {
+        for (const w of state.wells) {
+          const dx = w.x - x;
+          const dy = w.y - y;
+          const distSq = dx * dx + dy * dy + 4500;
+          const dist = Math.sqrt(distSq);
+          if (dist < w.r * 0.96) return pts;
+          const acc = w.mass / distSq;
+          vx += (dx / dist) * acc * sdt;
+          vy += (dy / dist) * acc * sdt;
+        }
+        x += vx * sdt;
+        y += vy * sdt;
+      }
+      if (i % 3 === 0) pts.push({ x, y });
+      if (x < -100 || x > W + 100 || y < -100 || y > H + 100) break;
+    }
+    return pts;
+  }
+
+  function step(dt) {
+    state.time += dt;
+    if (state.shake > 0) state.shake = Math.max(0, state.shake - dt * 36);
+    if (state.flash > 0) state.flash = Math.max(0, state.flash - dt * 2.8);
+    if (state.banner) {
+      state.banner.life -= dt;
+      if (state.banner.life <= 0) state.banner = null;
+    }
+
+    for (const a of state.asteroids) {
+      if (!a.alive) continue;
+      a.rot += a.rotSpeed * dt;
+      a.pulse += dt * 3.1;
+    }
+
+    // Update probes with sub-stepping for crisp orbital physics
+    const subSteps = 4;
+    const sdt = dt / subSteps;
+    for (const p of state.probes) {
+      p.life -= dt;
+      for (let s = 0; s < subSteps; s++) {
+        for (const w of state.wells) {
+          const dx = w.x - p.x;
+          const dy = w.y - p.y;
+          const distSq = dx * dx + dy * dy + 4500;
+          const dist = Math.sqrt(distSq);
+          if (dist < w.r + p.r * 0.5) {
+            p.life = 0;
+            spawnBurst(p.x, p.y, w.color, 26, 220);
+            state.shake = Math.max(state.shake, 7);
+            break;
+          }
+          const acc = w.mass / distSq;
+          p.vx += (dx / dist) * acc * sdt;
+          p.vy += (dy / dist) * acc * sdt;
+        }
+        if (p.life <= 0) break;
+        p.x += p.vx * sdt;
+        p.y += p.vy * sdt;
+
+        // Soft arena edge bounce once for wild bank shots
+        if (p.x < 18 || p.x > W - 18) { p.vx *= -0.92; p.x = Math.max(18, Math.min(W - 18, p.x)); }
+        if (p.y < 18 || p.y > H - 18) { p.vy *= -0.92; p.y = Math.max(18, Math.min(H - 18, p.y)); }
+
+        // Asteroid collisions
+        for (const a of state.asteroids) {
+          if (!a.alive) continue;
+          const dx = a.x - p.x;
+          const dy = a.y - p.y;
+          const hitR = a.r + p.r + 5;
+          if (dx * dx + dy * dy <= hitR * hitR) {
+            a.alive = false;
+            p.hits += 1;
+            state.combo += 1;
+            state.maxCombo = Math.max(state.maxCombo, state.combo);
+            const basePts = a.kind === 'gold' ? 300 : (a.kind === 'magenta' ? 250 : 150);
+            const pts = basePts * state.combo;
+            state.score += pts;
+
+            const col = a.kind === 'gold' ? '#ffd166' : (a.kind === 'magenta' ? '#ff4db8' : '#36f3ff');
+            spawnBurst(a.x, a.y, col, 34, 340);
+            state.shake = Math.min(18, state.shake + 5 + state.combo * 1.4);
+            state.flash = Math.min(0.45, 0.14 + state.combo * 0.04);
+
+            const label = state.combo >= 5
+              ? `${state.combo}x SUPERNOVA! +${pts}`
+              : (state.combo >= 2 ? `${state.combo}x ORBIT! +${pts}` : `+${pts}`);
+            spawnPopup(a.x, a.y - 16, label, col, state.combo >= 4 ? 34 : 26);
+            playTone(340 + state.combo * 95, 0.22, 'sawtooth', 0.09, 680 + state.combo * 120);
+            syncHud();
+          }
+        }
+      }
+      p.trail.push({ x: p.x, y: p.y });
+      if (p.trail.length > 52) p.trail.shift();
+    }
+    state.probes = state.probes.filter((p) => p.life > 0);
+
+    // Check wave clear
+    if (state.asteroids.length > 0 && state.asteroids.every((a) => !a.alive) && !state.banner) {
+      const bonus = state.probesLeft * 250;
+      state.score += bonus;
+      state.banner = {
+        title: `WAVE ${state.wave} CLEARED`,
+        subtitle: `SCORE ${state.score.toLocaleString('en-US')}  ·  MAX COMBO ${state.maxCombo}x`,
+        life: 2.2,
+        maxLife: 2.2
+      };
+      state.flash = 0.35;
+      playTone(523, 0.35, 'triangle', 0.12, 1046);
+      syncHud();
+    }
+
+    for (const pt of state.particles) {
+      pt.x += pt.vx * dt;
+      pt.y += pt.vy * dt;
+      pt.vx *= 0.96;
+      pt.vy *= 0.96;
+      pt.life -= dt;
+    }
+    state.particles = state.particles.filter((pt) => pt.life > 0);
+
+    for (const rg of state.rings) {
+      rg.life -= dt;
+      const t = 1 - rg.life / rg.maxLife;
+      rg.r = 12 + (rg.maxR - 12) * (1 - Math.pow(1 - t, 3));
+    }
+    state.rings = state.rings.filter((rg) => rg.life > 0);
+
+    for (const pp of state.popups) {
+      pp.y += pp.vy * dt;
+      pp.vy *= 0.94;
+      pp.life -= dt;
+    }
+    state.popups = state.popups.filter((pp) => pp.life > 0);
+  }
+
+  function draw() {
+    const tier = state.renderTier;
+    ctx.save();
+
+    if (state.shake > 0.2 && tier >= 3) {
+      const sx = (Math.sin(state.time * 73) * state.shake);
+      const sy = (Math.cos(state.time * 61) * state.shake);
+      ctx.translate(sx, sy);
+    }
+
+    // Background
+    const bgGrad = ctx.createRadialGradient(W * 0.55, H * 0.48, 40, W * 0.5, H * 0.5, Math.max(W, H) * 0.78);
+    bgGrad.addColorStop(0, tier >= 3 ? '#140f2e' : '#0b0d1b');
+    bgGrad.addColorStop(0.55, '#080a18');
+    bgGrad.addColorStop(1, '#04050c');
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, W, H);
+
+    // Subtle orbital coordinate grid
+    ctx.strokeStyle = tier === 1 ? 'rgba(54, 243, 255, 0.14)' : 'rgba(130, 165, 255, 0.055)';
+    ctx.lineWidth = 1;
+    const gridStep = 64;
+    ctx.beginPath();
+    for (let x = 0; x < W; x += gridStep) { ctx.moveTo(x, 0); ctx.lineTo(x, H); }
+    for (let y = 0; y < H; y += gridStep) { ctx.moveTo(0, y); ctx.lineTo(W, y); }
+    ctx.stroke();
+
+    // Starfield
+    if (tier >= 2) {
+      for (const st of stars) {
+        const tw = 0.55 + 0.45 * Math.sin(state.time * st.speed + st.twinkle);
+        ctx.globalAlpha = st.a * tw;
+        ctx.fillStyle = st.hue;
+        ctx.beginPath();
+        ctx.arc(st.x * W, st.y * H, st.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    // Gravity wells
+    for (const w of state.wells) {
+      const pulse = 1 + Math.sin(state.time * 3.5) * 0.07;
+      if (tier >= 2) {
+        const g = ctx.createRadialGradient(w.x, w.y, w.r * 0.3, w.x, w.y, w.r * 4.5);
+        g.addColorStop(0, w.glow);
+        g.addColorStop(0.45, 'rgba(196, 28, 131, 0.10)');
+        g.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(w.x, w.y, w.r * 4.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // Concentric gravity rings
+      for (let i = 1; i <= 3; i++) {
+        const rr = w.r * (1.45 + i * 0.72) + Math.sin(state.time * 2.2 - i) * 5;
+        ctx.strokeStyle = tier === 1 ? 'rgba(255, 77, 184, 0.45)' : 'rgba(255, 115, 205, 0.16)';
+        ctx.lineWidth = tier === 1 ? 1.5 : 1.2;
+        ctx.setLineDash([8, 10]);
+        ctx.beginPath();
+        ctx.arc(w.x, w.y, rr, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+
+      // Accretion core
+      ctx.save();
+      ctx.shadowColor = w.color;
+      ctx.shadowBlur = tier >= 3 ? 34 : 0;
+      ctx.fillStyle = tier === 1 ? 'transparent' : '#170a24';
+      ctx.strokeStyle = w.color;
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(w.x, w.y, w.r * pulse, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      if (tier >= 2) {
+        const coreG = ctx.createRadialGradient(w.x - 8, w.y - 8, 4, w.x, w.y, w.r);
+        coreG.addColorStop(0, '#ffffff');
+        coreG.addColorStop(0.35, w.color);
+        coreG.addColorStop(1, '#1a0728');
+        ctx.fillStyle = coreG;
+        ctx.beginPath();
+        ctx.arc(w.x, w.y, w.r * 0.76 * pulse, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // Dotted trajectory prediction arc
+    if (tier >= 2) {
+      const arc = predictTrajectory(state.launcher.aimAngle, state.launcher.power, 145);
+      for (let i = 0; i < arc.length; i++) {
+        const t = 1 - i / arc.length;
+        ctx.fillStyle = `rgba(54, 243, 255, ${0.15 + t * 0.72})`;
+        ctx.beginPath();
+        ctx.arc(arc[i].x, arc[i].y, 2.2 + t * 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Orbital cannon launcher
+    const lx = state.launcher.x;
+    const ly = state.launcher.y;
+    ctx.save();
+    ctx.translate(lx, ly);
+    ctx.rotate(state.launcher.aimAngle);
+    ctx.shadowColor = '#36f3ff';
+    ctx.shadowBlur = tier >= 3 ? 22 : 0;
+    ctx.fillStyle = '#0e172c';
+    ctx.strokeStyle = '#36f3ff';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(0, 0, 22, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#36f3ff';
+    ctx.fillRect(10, -6, 26, 12);
+    ctx.restore();
+
+    // Crystal asteroids
+    for (const a of state.asteroids) {
+      if (!a.alive) continue;
+      const col = a.kind === 'gold' ? '#ffd166' : (a.kind === 'magenta' ? '#ff4db8' : '#36f3ff');
+      const fillCol = a.kind === 'gold'
+        ? 'rgba(255, 209, 102, 0.24)'
+        : (a.kind === 'magenta' ? 'rgba(255, 77, 184, 0.24)' : 'rgba(54, 243, 255, 0.22)');
+
+      ctx.save();
+      ctx.translate(a.x, a.y);
+      ctx.rotate(a.rot);
+      ctx.shadowColor = col;
+      ctx.shadowBlur = tier >= 3 ? 22 : 0;
+      ctx.beginPath();
+      a.verts.forEach((v, idx) => {
+        const px = Math.cos(v.ang) * v.r;
+        const py = Math.sin(v.ang) * v.r;
+        if (idx === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      });
+      ctx.closePath();
+      if (tier >= 2) {
+        ctx.fillStyle = fillCol;
+        ctx.fill();
+      }
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 3;
+      ctx.stroke();
+
+      // Inner crystal core glint
+      if (tier >= 3) {
+        ctx.fillStyle = '#ffffff';
+        ctx.globalAlpha = 0.65 + 0.35 * Math.sin(a.pulse);
+        ctx.beginPath();
+        ctx.arc(0, 0, a.r * 0.22, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // Active probes + glowing plasma ribbons
+    for (const p of state.probes) {
+      if (p.trail.length > 1) {
+        for (let i = 1; i < p.trail.length; i++) {
+          const f = i / p.trail.length;
+          ctx.strokeStyle = f > 0.65
+            ? `rgba(255, 255, 255, ${f * 0.9})`
+            : `rgba(54, 243, 255, ${f * 0.78})`;
+          ctx.lineWidth = 2 + f * 9;
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(p.trail[i - 1].x, p.trail[i - 1].y);
+          ctx.lineTo(p.trail[i].x, p.trail[i].y);
+          ctx.stroke();
+        }
+      }
+      ctx.save();
+      ctx.shadowColor = '#36f3ff';
+      ctx.shadowBlur = tier >= 3 ? 28 : 0;
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Shockwave rings
+    if (tier >= 3) {
+      for (const rg of state.rings) {
+        const a = Math.max(0, rg.life / rg.maxLife);
+        ctx.strokeStyle = rg.color;
+        ctx.globalAlpha = a * 0.8;
+        ctx.lineWidth = 4 * a;
+        ctx.beginPath();
+        ctx.arc(rg.x, rg.y, rg.r, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+
+      // Particles
+      for (const pt of state.particles) {
+        const a = Math.max(0, pt.life / pt.maxLife);
+        ctx.globalAlpha = a;
+        ctx.fillStyle = pt.color;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, pt.r * a, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+
+      // Floating combo popups
+      for (const pp of state.popups) {
+        const a = Math.min(1, (pp.life / pp.maxLife) * 1.4);
+        ctx.save();
+        ctx.globalAlpha = a;
+        ctx.font = `900 ${pp.size}px "JetBrains Mono", ui-monospace, monospace`;
+        ctx.textAlign = 'center';
+        ctx.shadowColor = pp.color;
+        ctx.shadowBlur = 16;
+        ctx.fillStyle = pp.color;
+        ctx.fillText(pp.text, pp.x, pp.y);
+        ctx.restore();
+      }
+
+      // Flash overlay
+      if (state.flash > 0.01) {
+        ctx.fillStyle = `rgba(255, 77, 184, ${state.flash * 0.25})`;
+        ctx.fillRect(0, 0, W, H);
+      }
+
+      // Wave clear banner
+      if (state.banner) {
+        const alpha = Math.min(1, state.banner.life * 2, (state.banner.maxLife - state.banner.life + 0.15) * 4);
+        ctx.save();
+        ctx.globalAlpha = Math.max(0, alpha);
+        const bw = 640, bh = 128;
+        const bx = (W - bw) / 2, by = (H - bh) / 2;
+        ctx.fillStyle = 'rgba(10, 12, 26, 0.88)';
+        ctx.strokeStyle = '#ff4db8';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.roundRect(bx, by, bw, bh, 22);
+        ctx.fill();
+        ctx.stroke();
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#ffffff';
+        ctx.font = '900 42px "JetBrains Mono", ui-monospace, monospace';
+        ctx.fillText(state.banner.title, W / 2, by + 58);
+        ctx.fillStyle = '#36f3ff';
+        ctx.font = '700 22px "JetBrains Mono", ui-monospace, monospace';
+        ctx.fillText(state.banner.subtitle, W / 2, by + 98);
+        ctx.restore();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  // Interactive controls for human play
+  function updateAimFromPointer(clientX, clientY) {
+    const dx = clientX - state.launcher.x;
+    const dy = clientY - state.launcher.y;
+    state.launcher.aimAngle = Math.atan2(dy, dx);
+    const dist = Math.hypot(dx, dy);
+    state.launcher.power = Math.max(520, Math.min(980, dist * 2.1));
+  }
+  canvas.addEventListener('pointermove', (e) => {
+    if (state.manualStepping) return;
+    updateAimFromPointer(e.clientX, e.clientY);
+  });
+  canvas.addEventListener('pointerdown', (e) => {
+    if (state.manualStepping) return;
+    ensureAudio();
+    if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+    updateAimFromPointer(e.clientX, e.clientY);
+    fireProbe();
+  });
+  window.addEventListener('keydown', (e) => {
+    if (state.manualStepping) return;
+    if (e.code === 'Space') {
+      ensureAudio();
+      fireProbe();
+    } else if (e.key === 'r' || e.key === 'R') {
+      loadWave(state.wave);
+    } else if (e.key === '2') {
+      loadWave(2);
+    } else if (e.key === '1') {
+      loadWave(1);
+    }
+  });
+
+  // Expose deterministic control hook for live browser capture
+  window.__ORBIT_SLING__ = {
+    setManual(flag) { state.manualStepping = flag; },
+    setRenderTier(tier) { state.renderTier = tier; },
+    setHudVisible(visible) {
+      hudEl.style.display = visible ? 'flex' : 'none';
+      hintEl.style.display = visible ? 'block' : 'none';
+    },
+    setHudSafeZone(topPx, leftPx, rightPx) {
+      hudEl.style.top = `${topPx}px`;
+      hudEl.style.left = `${leftPx}px`;
+      hudEl.style.right = `${rightPx}px`;
+    },
+    setHintText(txt) { hintEl.textContent = txt; },
+    setHintVisible(visible) { hintEl.style.display = visible ? 'block' : 'none'; },
+    resetScore() {
+      state.score = 0;
+      state.combo = 0;
+      state.maxCombo = 1;
+      state.banner = null;
+      syncHud();
+    },
+    loadWave,
+    setAim(angle, power) {
+      state.launcher.aimAngle = angle;
+      state.launcher.power = power;
+    },
+    fire() { return fireProbe(); },
+    step(dt) { step(dt); draw(); },
+    draw() { draw(); },
+    getState() {
+      return {
+        wave: state.wave,
+        score: state.score,
+        combo: state.combo,
+        maxCombo: state.maxCombo,
+        probesLeft: state.probesLeft,
+        activeProbes: state.probes.length,
+        aliveAsteroids: state.asteroids.filter((a) => a.alive).length
+      };
+    }
+  };
+
+  loadWave(1);
+  let last = performance.now();
+  function loop(now) {
+    if (!state.manualStepping) {
+      const dt = Math.min(0.033, (now - last) / 1000);
+      last = now;
+      step(dt);
+      draw();
+    }
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
